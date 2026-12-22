@@ -4,7 +4,7 @@ Status on 2026-12-14: the "Must have" list is built and works in a container and
 greetd, PAM and Cage, also installed from an Adamite ISO. It hasn't run on real hardware yet. See "Tests it
 has to pass".
 
-adamite-greeter is a graphical, touch-friendly login window for [Adamite](https://github.com/lutvzn/adamite).
+adamite-greeter is a graphical, touch-friendly login window for [Adamite](https://github.com/AdamiteLinux/adamite).
 It runs on [greetd](https://git.sr.ht/~kennylevinsen/greetd), which does the actual logging in.
 
 Facts marked **(checked)** were confirmed on 2026-12-13 in Adamite's experimental image, which is
@@ -35,7 +35,7 @@ touchscreens to 27-inch 4K monitors, all 16:9.
   doesn't pick a scale, so a small launcher script does, with `wlr-randr`. The image has that already.
 - **No Qt.** Adamite's experimental image fails to build if a Qt package gets in.
 - **The touch keyboard is part of the greeter's process.** The code is in our own library,
-  [adamite-keyboard](https://github.com/lutvzn/adamite-keyboard), with the code that reads controllers, because the
+  [adamite-keyboard](https://github.com/AdamiteLinux/adamite-keyboard), with the code that reads controllers, because the
   installer and the desktops use it too. `Cargo.toml` names the version. It replaced Stevia, which needed
   2 seconds to settle at startup, didn't open when it saw a physical keyboard, and is a separate program
   that sees the password. `ibus` isn't needed.
@@ -356,7 +356,7 @@ from libadwaita) and the logos in `data/desktops/`.
   password (checked). greetd with tuigreet worked in the VM with the keyring, SELinux and all three
   desktops.
 - `greetd-selinux` has to be installed along with greetd. The package requires both.
-- It's a signed RPM from [adamite-pkgs](https://github.com/lutvzn/packages), built from a pinned release. The
+- It's a signed RPM from [adamite-pkgs](https://github.com/AdamiteLinux/adamite-pkgs), built from a pinned release. The
   README there says how to make a new version.
 - Only Adamite's experimental image uses it. The normal one keeps Plasma's login screen, so people can still
   switch between it and Anatase.
