@@ -196,7 +196,7 @@ runs it while nobody is logged in.
   programs lock it, and keeps its own lock screen. There this gives up without locking.
 - The desktop does the locking. If the program crashes, the screen goes black and stays locked (checked with
   labwc), and `adamite-lock.service` starts it again. Hyprland refuses that second start unless
-  `misc:allow_session_lock_restore` is on.
+  `misc:allow_session_lock_restore` is on (both checked). Without it, only a text login gets out.
 - Different from the greeter: only the user who locked, no sessions, and only Sleep in the power menu, because a
   passer-by could lose someone's open work. The desktop turns the screen off, not this.
 - Every monitor has a window. The page is on the one that gets the keys, and moves when that changes or when
@@ -208,8 +208,9 @@ runs it while nobody is logged in.
 - Lock with `systemctl --user start adamite-lock`. It returns once the screen is locked, and logind's `LockedHint`
   is set by then. Doing it twice does nothing (all checked). Don't run the program directly: the service has the
   settings that `adamite-greeter-session` has for the greeter.
-- `adamite-lock-watch.service` runs `swayidle`, to lock for `loginctl lock-session` (checked) and before sleep (not
-  tested). Only turn it on where no other lock screen does this.
+- `adamite-lock-watch.service` runs `swayidle`, to lock for `loginctl lock-session` and before sleep (both
+  checked). Only turn it on where no other lock screen does this: with Noctalia running, Noctalia got there first
+  and ours was refused (seen on labwc).
 - It takes controllers for itself, so a game behind it gets nothing.
 - It's a second program because its libraries made the greeter start about 3 ms slower. The linker still
   gives the greeter `gtk4-layer-shell`, which costs about 1 ms, so that package is needed for both.
@@ -469,9 +470,14 @@ and SELinux enforcing. Earlier VM tests also covered two graphics cards. 5 is st
    - if the greeter crashes, there's still a way to log in
 5. **On real hardware:** the 2023 ROG Ally and a laptop with NVIDIA graphics. Measure the time from
    greetd starting to a usable window.
-6. **The lock screen.** `./lock-test.sh` passes, and the services worked in a container with systemd. Still to do,
-   in a VM and then on real hardware, with Hyprland, Niri and labwc: lock and unlock, SELinux, sleep and waking up,
-   a crash, unplugging a monitor, touch, a controller with a game behind the lock, and Ctrl+Alt+F2.
+6. **The lock screen.** `./lock-test.sh` passes. On 2026-12-31 these passed in a VM started from an Adamite image
+   (not installed from the ISO, no Secure Boot), with SELinux enforcing and no denials, on Hyprland, Niri and
+   labwc: a wrong and a right password, a crash, a text login meanwhile, unlocking with only a simulated
+   touchscreen, `loginctl lock-session`, and locking before sleep and unlocking after it. Sleep was the kernel's
+   `pm_test`, which only puts the devices to sleep. Fingerprints passed on Hyprland with a pretend reader, for
+   logging in and unlocking. Still to do on real hardware: real sleep, and whether the picture comes back after it
+   (the VM's graphics lose it, also when nothing is locked), a real reader, unplugging a monitor, and a controller
+   with a game behind the lock.
 
 ## Open questions
 
