@@ -5,7 +5,8 @@ greetd, PAM and Cage, also installed from an Adamite ISO. It hasn't run on real 
 has to pass".
 
 adamite-greeter is a graphical, touch-friendly login window for [Adamite](https://github.com/AdamiteLinux/adamite).
-It runs on [greetd](https://git.sr.ht/~kennylevinsen/greetd), which does the actual logging in.
+It runs on [greetd](https://git.sr.ht/~kennylevinsen/greetd), which does the actual logging in. Since
+2026-12-31 the same window is also a lock screen. See "Lock screen".
 
 Facts marked **(checked)** were confirmed on 2026-12-13 in Adamite's experimental image, which is
 built on Fedora bootc 45. Everything else is a decision or still needs testing.
@@ -27,7 +28,7 @@ touchscreens to 27-inch 4K monitors, all 16:9.
 ## Decisions
 
 - **greetd** starts sessions and talks to PAM. The greeter never runs as root and never checks a
-  password itself.
+  password itself. The lock screen does, as the user, because greetd isn't there for that.
 - **Rust with GTK 4 and libadwaita**, through the gtk4-rs bindings. The image already has both
   libraries (checked: GTK 4.24.2, libadwaita 1.10.0), so only the compiled greeter adds size.
 - **Cage** is the compositor (checked: 0.3.1 is in Fedora 45, 73 KB installed, and needs nothing the
@@ -41,7 +42,10 @@ touchscreens to 27-inch 4K monitors, all 16:9.
   that sees the password. `ibus` isn't needed.
 - **No dependencies beyond these** without a reason written down here. The only other crates are
   `serde_json`, because greetd's messages are JSON (the state file uses it too), and `adamite-keyboard`. That
-  brings `glib-unix`, which waits for a controller, and nothing else.
+  brings `glib-unix`, which waits for a controller, and nothing else. `gtk4-session-lock` is only for the
+  lock screen: a desktop only lets a program lock it through a Wayland protocol that GTK doesn't speak. It
+  needs the C library `gtk4-layer-shell`. PAM has no crate here: `src/pam.rs` declares the five functions it
+  calls.
 
 ## First version
 
@@ -90,10 +94,6 @@ touchscreens to 27-inch 4K monitors, all 16:9.
   this (checked). No volume: each user has their own sound server, so it wouldn't be theirs.
 - A button that shows the keyboard layout and changes it, for people who use more than one.
 - Names on every control, so a screen reader could use them.
-
-### Second version
-
-- Fingerprint login (see below).
 
 ### Left out on purpose
 
@@ -186,6 +186,46 @@ Pressing LT twice locks shift. The PIN pad has the same buttons for the digits a
   count.
 - During a text login the greeter leaves the screen alone.
 - The device doesn't go to sleep by itself. The power menu does that.
+
+## Lock screen
+
+`adamite-lock` shows the login window on top of a running desktop. The greeter can't do that itself: greetd only
+runs it while nobody is logged in.
+
+- It uses the Wayland protocol ext-session-lock-v1, which Hyprland, Niri and labwc have. Plasma doesn't let other
+  programs lock it, and keeps its own lock screen. There this gives up without locking.
+- The desktop does the locking. If the program crashes, the screen goes black and stays locked (checked with
+  labwc), and `adamite-lock.service` starts it again. Hyprland refuses that second start unless
+  `misc:allow_session_lock_restore` is on (both checked). Without it, only a text login gets out.
+- Different from the greeter: only the user who locked, no sessions, and only Sleep in the power menu, because a
+  passer-by could lose someone's open work. The desktop turns the screen off, not this.
+- Every monitor has a window. The page is on the one that gets the keys, and moves when that changes or when
+  the monitor is unplugged. What was typed stays (checked).
+- `src/pam.rs` answers like greetd, over a socket pair inside the program, so `ui.rs` treats both the same. PAM's
+  settings are in `data/adamite-lock.pam`. pam_unix checks the user's own password through its own helper, so we
+  need no rights. Without that file it doesn't lock, because nothing could unlock it.
+- Escape before the first answer doesn't reach PAM, which would count it as a wrong password.
+- Lock with `systemctl --user start adamite-lock`. It returns once the screen is locked, and logind's `LockedHint`
+  is set by then. Doing it twice does nothing (all checked). Don't run the program directly: the service has the
+  settings that `adamite-greeter-session` has for the greeter.
+- `adamite-lock-watch.service` runs `swayidle`, to lock for `loginctl lock-session` and before sleep (both
+  checked). Only turn it on where no other lock screen does this: with Noctalia running, Noctalia got there first
+  and ours was refused (seen on labwc).
+- It takes controllers for itself, so a game behind it gets nothing.
+- It's a second program because its libraries made the greeter start about 3 ms slower. The linker still
+  gives the greeter `gtk4-layer-shell`, which costs about 1 ms, so that package is needed for both.
+
+Limits:
+
+- `gtk4-layer-shell` doesn't show popups on a locked screen (checked in its source). adamite-keyboard shows the
+  accents inside the window since 0.1.1, because our page is a `gtk::Overlay` (checked). The menu of the password
+  box stays invisible.
+- `loginctl unlock-session` does nothing.
+- If it can't be unlocked, a text login on Ctrl+Alt+F2 can end the session, and its open work with it.
+
+Still to do in Adamite: Noctalia locks the screen there. Turn its lock screen off, which also turns off its locking
+for logind and before sleep. Point its session menu, idle lock and the desktops' shortcuts here, turn on
+`adamite-lock-watch.service` and Hyprland's setting, and let `adamite nap` ask logind instead of Noctalia.
 
 ## Keyboard layout
 
@@ -294,17 +334,24 @@ podman run --rm --security-opt label=disable -v "$PWD:/w" -w /w \
 ```
 
 - `./bench.sh` measures the speed, in the same container, and fails if the greeter got slow.
+- `./lock-test.sh` locks and unlocks a desktop in the same container, with real PAM. With a folder as its
+  argument, it puts pictures of the lock screen there.
 
 To install: `target/release/adamite-greeter`, `data/adamite-greeter-session` and `data/adamite-greeter-screen`
 go in `/usr/bin`, and `data/adamite-greeter.conf` in `/usr/lib/tmpfiles.d`. They need `greetd`, `cage`,
-`wlr-randr`, `swayidle` and `awk`.
+`wlr-randr`, `swayidle` and `awk`. For the lock screen, `target/release/adamite-lock` goes in `/usr/bin`,
+`data/adamite-lock.pam` in `/etc/pam.d/adamite-lock`, and the two `data/adamite-lock*.service` files in
+`/usr/lib/systemd/user`. It needs `gtk4-layer-shell` and `pam`, and `pam-devel` and `gtk4-layer-shell-devel` to
+build. `cargo test` uses PAM's modules. "Fingerprint" says where its two files go.
 
 The license is AGPL 3.0 only, in `LICENSE`. Two parts keep their own: `src/adwaita.css` (LGPL 2.1 or later,
 from libadwaita) and the logos in `data/desktops/`.
 
 | File | Job |
 |---|---|
+| `src/main.rs`, `src/bin/adamite-lock.rs` | The two programs. `src/lib.rs` is what they share |
 | `src/ui.rs` | The window, and the conversation with greetd |
+| `src/lock.rs`, `src/pam.rs` | Locking the screen, and checking the password to unlock it |
 | `src/status.rs` | The battery and network icons |
 | `src/greetd.rs` | greetd's protocol |
 | `src/sessions.rs`, `src/users.rs` | What can be chosen |
@@ -313,6 +360,10 @@ from libadwaita) and the logos in `data/desktops/`.
 | `data/adamite-greeter-session` | What greetd runs: starts Cage and the greeter, set up to be fast |
 | `data/adamite-greeter-screen` | What Cage runs: sets the scale and tells the greeter the display |
 | `data/adamite-greeter.conf` | Creates the folder for the last choices at boot |
+| `data/adamite-lock.service`, `data/adamite-lock-watch.service` | The lock screen, and what starts it before sleep |
+| `data/adamite-lock.pam` | How PAM checks the password to unlock |
+| `data/adamite-greeter.pam`, `data/adamite-lock-fingerprint.pam` | How PAM asks for a finger |
+| `lock-test.sh`, `lock-test.py` | Tests for the lock screen |
 | `tests/launcher.rs` | Tests for these two scripts |
 | `bench.sh`, `bench.py` | The speed test |
 | `pretend-status.py` | The battery and Wi-Fi in `try.sh`, which has no real ones |
@@ -320,7 +371,7 @@ from libadwaita) and the logos in `data/desktops/`.
 
 ## Security
 
-- Run as the unprivileged `greetd` user. Ship no setuid file, polkit rule or root helper.
+- Run as the unprivileged `greetd` user, and the lock screen as whoever locked it. Ship no setuid file, polkit rule or root helper.
 - Never log, save or print a password or a PAM response, including in debug mode and crash reports.
 - The password field keeps its text until Escape, also after switching users or a wrong password. This
   was asked for. It means a typed password stays in memory, and behind the show button, if someone walks
@@ -361,15 +412,30 @@ from libadwaita) and the logos in `data/desktops/`.
 - Only Adamite's experimental image uses it. The normal one keeps Plasma's login screen, so people can still
   switch between it and Anatase.
 
-## Fingerprint login (second version)
+## Fingerprint
 
-- It needs `fprintd`, `fprintd-pam` and a PAM setup, about 2 MB.
-- greetd has one PAM setup and handles one attempt at a time, so a fingerprint and a password can't
-  be checked side by side the way GDM does it.
-- Idea to test: start with the fingerprint, and when the user taps the password box, cancel and
-  start a password login. This needs a PAM setup where the greeter can choose the method, and a
-  quick cancel while `pam_fprintd` is waiting. Neither has been tried.
+The button next to the password box starts the reader, on the login and the lock screen. It only shows if fprintd
+finds a reader, which is asked after the first picture. Saving a finger is the desktop's job (`fprintd-enroll`).
+
+- It needs `fprintd` and `fprintd-pam`, about 2 MB. Without them there is just no button.
+- greetd handles one attempt at a time, and holds a lock while PAM works (read in its source, 0.10.3). So a finger
+  and a password can't be checked side by side, and a waiting reader can't be cancelled. That's why there's a button,
+  and why the reader gives up after 10 seconds without a finger, or 3 wrong ones. A password entered meanwhile is
+  sent after that.
+- Login: `data/adamite-greeter.pam` goes in `/etc/pam.d/adamite-greeter`, and greetd's configuration needs
+  `service = "adamite-greeter"` under `[general]`. greetd can't pass on which method was chosen, so the greeter
+  writes the user into `/var/lib/greetd/.local/share/adamite-greeter/fingerprint` just for that attempt, and PAM only
+  asks for a finger if the user is in there. The file can't let anyone in: the finger still has to match.
+- Without that setting the button still shows, but only says that there was no finger to compare with.
+- Lock screen: `data/adamite-lock-fingerprint.pam` goes in `/etc/pam.d/adamite-lock-fingerprint`. `pam.rs` checks the
+  finger while the password question stays open, so a wrong finger doesn't count as a wrong password.
 - A fingerprint carries no password, so the keyring stays locked after such a login.
+- Don't combine this with `authselect enable-feature with-fingerprint`. That puts the reader before the password in
+  `system-auth`, which both of our PAM setups include, so every login would first wait for a finger (read in
+  authselect's template, not tried). Adamite's readme suggests that command.
+- Checked with the real greetd and `pam_fprintd` and a pretend fprintd (`pretend-status.py`, also in `./try.sh`):
+  right, wrong and no saved finger, and a password typed meanwhile. Not checked: a real reader, SELinux (greetd has to
+  read that file), and polkit, which has to let the lock screen's service use the reader.
 - The 2023 ROG Ally ships with one of two sensors:
 
 | Sensor | USB ID | State with libfprint 1.94.100 |
@@ -404,6 +470,14 @@ and SELinux enforcing. Earlier VM tests also covered two graphics cards. 5 is st
    - if the greeter crashes, there's still a way to log in
 5. **On real hardware:** the 2023 ROG Ally and a laptop with NVIDIA graphics. Measure the time from
    greetd starting to a usable window.
+6. **The lock screen.** `./lock-test.sh` passes. On 2026-12-31 these passed in a VM started from an Adamite image
+   (not installed from the ISO, no Secure Boot), with SELinux enforcing and no denials, on Hyprland, Niri and
+   labwc: a wrong and a right password, a crash, a text login meanwhile, unlocking with only a simulated
+   touchscreen, `loginctl lock-session`, and locking before sleep and unlocking after it. Sleep was the kernel's
+   `pm_test`, which only puts the devices to sleep. Fingerprints passed on Hyprland with a pretend reader, for
+   logging in and unlocking. Still to do on real hardware: real sleep, and whether the picture comes back after it
+   (the VM's graphics lose it, also when nothing is locked), a real reader, unplugging a monitor, and a controller
+   with a game behind the lock.
 
 ## Open questions
 

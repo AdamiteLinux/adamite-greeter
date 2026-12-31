@@ -1,7 +1,8 @@
 # AGENTS.md
 
 adamite-greeter is a graphical, touch-friendly login window for Adamite. It runs on greetd, inside the
-Cage compositor, and has its own touch keyboard. It is written in Rust with GTK 4 and
+Cage compositor, and has its own touch keyboard. The same window is also the lock screen, as a second
+program, `adamite-lock`, that runs inside the desktop. It is written in Rust with GTK 4 and
 libadwaita (gtk4-rs bindings).
 
 Read [HANDOFF.md](HANDOFF.md) before starting work. It holds the full requirements, the checked facts
@@ -9,7 +10,7 @@ and the open questions. This file is the short list of rules. If a decision chan
 
 Adamite has no Rust, so build in the container: see "Building" in HANDOFF.md. Run `cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings` and `cargo test` before calling a change done, and look at
-interface changes with `./try.sh`.
+interface changes with `./try.sh`. Run `./lock-test.sh` after changing the window, `src/lock.rs` or `src/pam.rs`.
 
 ## Screens
 
@@ -36,7 +37,7 @@ The same window has to work on every screen size in this range, always 16:9. The
 
 ## Scope
 
-- Build the "Must have" list in HANDOFF.md first. Fingerprint login belongs to the second version.
+- Build the "Must have" list in HANDOFF.md first.
 - Don't add themes, wallpaper syncing, plugins, X11 sessions, remote login or automatic login.
 - No Qt. No new dependency, crates included, without a reason written in HANDOFF.md.
 - The touch keyboard is built in, from our own library adamite-keyboard. Don't add Stevia, `ibus` or Maliit, and
@@ -67,8 +68,8 @@ The same window has to work on every screen size in this range, always 16:9. The
 
 ## Security
 
-- The greeter runs as the unprivileged `greetd` user and never checks passwords itself. Ship no
-  setuid file, polkit rule or root helper.
+- The greeter runs as the unprivileged `greetd` user and never checks passwords itself. Only the lock
+  screen does, as the user who locked it, through PAM. Ship no setuid file, polkit rule or root helper.
 - Never log, save or print a password or PAM response, including in debug output and crash reports.
   The password field keeps its text until Escape, also after switching users or a wrong password.
   Clear it when PAM asks another question, which may show its answer on screen.
@@ -82,6 +83,17 @@ The same window has to work on every screen size in this range, always 16:9. The
 - Don't reveal whether an account exists beyond what the user list shows.
 - Don't ship an SELinux policy change without showing that it's needed.
 
+## Lock screen
+
+- The desktop keeps the screen locked, not our window. Only call `unlock` after PAM said yes. Every other way
+  to end, crashes included, must leave the screen locked.
+- Never lock when unlocking can't work, for example without PAM's `adamite-lock` file.
+- `ui.rs` must not use `lock.rs`, `pam.rs` or `gtk4_session_lock`: the greeter would then load their libraries
+  and start slower.
+- Popups don't show on a locked screen. Put what has to be seen in the window or in an `adw::Dialog`.
+- The page moves between windows when a monitor comes or goes. Don't tie anything to one window.
+- Don't offer power off or restart there: whoever walks by could lose someone's open work.
+
 ## greetd and sessions
 
 - Never block the GTK main loop while waiting for greetd. `Client` blocks, so `ui.rs` calls it on
@@ -94,6 +106,8 @@ The same window has to work on every screen size in this range, always 16:9. The
 - Parse `Exec` as the Desktop Entry specification says and quote every argument, because greetd runs the
   command with `sh -c`.
 - The session starts only after the greeter exits.
+- greetd can't cancel while PAM waits for a finger. Only start the reader when someone presses its button, and
+  keep its timeout in `data/*.pam` short.
 
 ## Interface
 

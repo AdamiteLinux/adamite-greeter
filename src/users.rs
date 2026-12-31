@@ -21,6 +21,16 @@ pub fn load() -> Vec<User> {
     }
 }
 
+/// Whoever runs this, even if it's an account that `load` leaves out.
+pub fn me() -> User {
+    let name = gtk::glib::user_name().to_string_lossy().into_owned();
+    let known = load().into_iter().find(|user| user.name == name);
+    known.unwrap_or_else(|| User {
+        label: name.clone(),
+        name,
+    })
+}
+
 /// Turns the list until this user, or else the first one, is in the middle. Returns that position.
 pub fn center(users: &mut [User], name: &str) -> usize {
     let middle = users.len() / 2;

@@ -24,7 +24,13 @@ const DEFAULT_SESSION: &str = "hyprland";
 const IDLE: Duration = Duration::from_secs(120);
 
 struct Ui {
-    window: adw::Window,
+    /// The one with the page. While the screen is locked, every monitor has a window.
+    window: RefCell<adw::Window>,
+    /// Everything in the window.
+    page: gtk::Overlay,
+    /// Set when this unlocks the screen of a running session, instead of starting one.
+    lock: Option<Box<dyn Lock>>,
+    connect: Connect,
     carousel: adw::Carousel,
     /// One for each of `users`, in the same order.
     faces: Vec<gtk::Button>,
@@ -37,6 +43,8 @@ struct Ui {
     field: gtk::Overlay,
     entry: gtk::Entry,
     peek: gtk::ToggleButton,
+    /// Uses the fingerprint reader. Hidden without one.
+    finger: gtk::Button,
     submit: gtk::Button,
     message: gtk::Label,
     power: gtk::Button,
@@ -61,6 +69,10 @@ struct Ui {
     wait: RefCell<Option<glib::SourceId>>,
     /// PAM is waiting for an answer.
     asking: Cell<bool>,
+    /// PAM is waiting for a finger, not for an answer.
+    scanning: Cell<bool>,
+    /// Enter was pressed on a password meanwhile.
+    entered: Cell<bool>,
     /// PAM accepted the user without asking anything, and the arrow hasn't been pressed yet.
     ready: Cell<bool>,
     /// The last touch, key, or anything else from a person.
@@ -80,8 +92,19 @@ pub struct Start {
     sessions: Vec<Session>,
     state: State,
     state_path: PathBuf,
+    connect: Connect,
     login: Option<Login>,
 }
+
+/// Keeps the desktop hidden until the password is right.
+pub trait Lock {
+    /// Locks the screen, and gets a window for every monitor, also for those plugged in later.
+    fn lock(&self, window_for: Box<dyn Fn(&gdk::Monitor) -> adw::Window>);
+    fn unlock(&self);
+}
+
+/// Connects to what checks the password.
+type Connect = fn() -> Result<Client, Error>;
 
 /// The answer is only good for the user it names.
 type Login = JoinHandle<Result<(Client, String, Reply), Error>>;
@@ -91,33 +114,67 @@ pub fn prepare() -> Start {
     let mut users = users::load();
     let state_path = glib::user_data_dir().join("adamite-greeter/state.json");
     let state = State::load(&state_path);
+    // Or this login would ask for a finger, if the greeter was killed while the last one did.
+    let _ = std::fs::remove_file(finger_list(&state_path));
     let selected = users::center(&mut users, &state.last_user);
-    let login = users.get(selected).map(|user| {
-        let user = user.name.clone();
-        thread::spawn(move || {
-            let client = connect()?;
-            let reply = log_in(&client, &user)?;
-            Ok((client, user, reply))
-        })
-    });
     Start {
-        login,
+        login: users.get(selected).map(|user| log_in_early(connect, user)),
         sessions: sessions::load(Path::new(SESSIONS)),
         users,
         selected,
         state,
         state_path,
+        connect,
     }
+}
+
+/// The same for unlocking, which only the user running this can do.
+pub fn prepare_lock(connect: Connect) -> Start {
+    let me = users::me();
+    Start {
+        login: Some(log_in_early(connect, &me)),
+        sessions: Vec::new(),
+        users: vec![me],
+        selected: 0,
+        state: State::default(),
+        // Nothing is saved. Only the list for the reader goes there.
+        state_path: glib::user_runtime_dir().join("adamite-lock/state.json"),
+        connect,
+    }
+}
+
+fn log_in_early(connect: Connect, user: &User) -> Login {
+    let user = user.name.clone();
+    thread::spawn(move || {
+        let client = connect()?;
+        let reply = log_in(&client, &user, None)?;
+        Ok((client, user, reply))
+    })
 }
 
 fn connect() -> Result<Client, Error> {
     Client::connect(&std::env::var("GREETD_SOCK").map_err(|_| "GREETD_SOCK isn't set")?)
 }
 
-fn log_in(client: &Client, user: &str) -> Result<Reply, Error> {
+/// With `finger_list`, PAM asks for a finger before the password. adamite-greeter.pam looks into that file.
+fn log_in(client: &Client, user: &str, finger_list: Option<&Path>) -> Result<Reply, Error> {
     // greetd refuses a new login while the last one, even a failed one, is there.
     client.cancel_session()?;
-    client.create_session(user)
+    let Some(list) = finger_list else {
+        return client.create_session(user);
+    };
+    if let Some(folder) = list.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(list, user)?;
+    let reply = client.create_session_with_finger(user);
+    // PAM has read it before it says anything.
+    std::fs::remove_file(list)?;
+    reply
+}
+
+fn finger_list(state_path: &Path) -> PathBuf {
+    state_path.with_file_name("fingerprint")
 }
 
 /// Does something slow on another thread.
@@ -125,13 +182,15 @@ async fn wait<T: Send + 'static>(slow: impl FnOnce() -> T + Send + 'static) -> T
     gio::spawn_blocking(slow).await.expect("a thread failed")
 }
 
-pub fn open(start: Start) {
+pub fn open(start: Start, lock: Option<Box<dyn Lock>>) {
+    let locking = lock.is_some();
     let Start {
         users,
         selected,
         sessions,
         state,
         state_path,
+        connect,
         login,
     } = start;
 
@@ -158,6 +217,7 @@ pub fn open(start: Start) {
     people.append(&carousel);
     people.append(&next);
     let session = session_picker(&sessions);
+    session.set_visible(!locking);
 
     let prompt = gtk::Label::builder()
         .xalign(0.0)
@@ -186,7 +246,10 @@ pub fn open(start: Start) {
     peek.bind_property("active", &entry, "visibility")
         .sync_create()
         .build();
-    let submit = icon_button("go-next-symbolic", "Log in");
+    let submit = icon_button(
+        "go-next-symbolic",
+        if locking { "Unlock" } else { "Log in" },
+    );
     submit.add_css_class("suggested-action");
     submit.set_focus_on_click(false);
     // A button on top of the field, not the field's own icon: Tab can't reach that one.
@@ -204,7 +267,11 @@ pub fn open(start: Start) {
     let answer = row();
     answer.add_css_class("answer");
     warn_of_caps_lock(&caps_lock, &answer);
+    let finger = icon_button("auth-fingerprint-symbolic", "Use fingerprint");
+    finger.set_focus_on_click(false);
+    finger.set_visible(false);
     answer.append(&field);
+    answer.append(&finger);
     answer.append(&submit);
     let question = gtk::Box::new(gtk::Orientation::Vertical, 6);
     question.append(&prompt);
@@ -311,20 +378,15 @@ pub fn open(start: Start) {
     let below = gtk::Box::new(gtk::Orientation::Vertical, 0);
     below.append(&scroll);
     below.append(&room);
-    let screen = gtk::Overlay::builder().child(&below).build();
-    screen.add_overlay(&corner);
-    screen.add_overlay(&keys);
-
-    let window = adw::Window::builder()
-        .title("Log in")
-        .content(&screen)
-        .maximized(true)
-        .build();
-    // Only a login closes the window, not a shortcut such as Alt+F4.
-    window.connect_close_request(|_| glib::Propagation::Stop);
+    let page = gtk::Overlay::builder().child(&below).build();
+    page.add_overlay(&corner);
+    page.add_overlay(&keys);
 
     let ui = Rc::new(Ui {
-        window,
+        window: RefCell::new(new_window(locking)),
+        page,
+        lock,
+        connect,
         carousel,
         faces,
         previous,
@@ -334,6 +396,7 @@ pub fn open(start: Start) {
         field,
         entry,
         peek,
+        finger,
         submit,
         message,
         power,
@@ -350,6 +413,8 @@ pub fn open(start: Start) {
         busy: Cell::default(),
         wait: RefCell::default(),
         asking: Cell::default(),
+        scanning: Cell::default(),
+        entered: Cell::default(),
         ready: Cell::default(),
         used: Cell::new(Instant::now()),
         screen: RefCell::default(),
@@ -409,15 +474,10 @@ pub fn open(start: Start) {
         }
     ));
     ui.carousel.add_controller(arrows);
-    on_direction(
-        &ui.window,
-        glib::clone!(
-            #[strong]
-            ui,
-            move |direction| ui.move_focus(direction)
-        ),
-    );
-    ui.turn_off_when_idle();
+    // The desktop does this itself while it's locked.
+    if !locking {
+        ui.turn_off_when_idle();
+    }
     if let Some((list, rows, chosen)) = ui.session_list() {
         ui.wake_from(&list);
         // Or the first arrow key would go to the first row, not to the one next to the chosen one.
@@ -457,6 +517,14 @@ pub fn open(start: Start) {
         ui,
         move |_| ui.submit()
     ));
+    ui.finger.connect_clicked(glib::clone!(
+        #[strong]
+        ui,
+        move |_| ui.scan()
+    ));
+    let finger = ui.finger.clone();
+    // After the first picture: this can start fprintd.
+    glib::spawn_future_local(async move { finger.set_visible(status::has_finger_reader().await) });
     let keys = gtk::EventControllerKey::new();
     keys.connect_key_pressed(glib::clone!(
         #[strong]
@@ -546,20 +614,21 @@ pub fn open(start: Start) {
                 #[strong]
                 ui,
                 move |connected| if connected {
-                    ui.window.add_css_class(GAMEPAD);
+                    ui.page.add_css_class(GAMEPAD);
                 } else {
-                    ui.window.remove_css_class(GAMEPAD);
+                    ui.page.remove_css_class(GAMEPAD);
                 }
             );
-            // The first picture doesn't wait for this.
-            glib::idle_add_local_once(move || gamepad::watch(false, press, connected));
+            // The first picture doesn't wait for this. Behind a locked screen, a game may still be running, and
+            // must not get the buttons too.
+            glib::idle_add_local_once(move || gamepad::watch(locking, press, connected));
             keys.add_css_class("keys");
             keys.set_height_request(room.height_request());
             ui.keys.set_child(Some(&keys));
         }
     );
     // Without a touchscreen, the button opens it.
-    let display = gtk::prelude::WidgetExt::display(&ui.window);
+    let display = gtk::prelude::WidgetExt::display(&ui.page);
     let seat = gdk::prelude::DisplayExt::default_seat(&display);
     let touch = seat.is_some_and(|s| s.capabilities().contains(gdk::SeatCapabilities::TOUCH));
     if touch {
@@ -596,37 +665,66 @@ pub fn open(start: Start) {
     if let Some(screen) = screen.and_downcast::<gdk::Monitor>() {
         fit(screen.geometry().height());
     }
-    ui.window.connect_realize(glib::clone!(
+    let add_window = glib::clone!(
         #[strong]
         ui,
-        move |window| {
-            let Some(surface) = window.surface() else {
-                return;
-            };
-            let fit = fit.clone();
-            surface.connect_height_notify(move |surface| fit(surface.height()));
-            let (ui, add_keyboard) = (ui.clone(), add_keyboard.clone());
-            let first = Cell::new(true);
-            surface.connect_layout(move |_, _, _| {
-                if !first.take() {
+        #[strong]
+        fit,
+        move |window: &adw::Window| {
+            on_direction(
+                window,
+                glib::clone!(
+                    #[strong]
+                    ui,
+                    move |direction| ui.move_focus(direction)
+                ),
+            );
+            let (ui, fit, add_keyboard) = (ui.clone(), fit.clone(), add_keyboard.clone());
+            window.connect_realize(move |window| {
+                let Some(surface) = window.surface() else {
                     return;
-                }
-                // Before the carousel has a size, it would stop at the first user and report them as chosen.
-                if let Some(face) = ui.faces.get(ui.selected.get()) {
-                    ui.carousel.scroll_to(face, false);
-                }
-                // A closed keyboard can wait until the rest is on screen.
-                if ui.keys.child().is_none() {
-                    glib::idle_add_local_once(add_keyboard.clone());
-                }
+                };
+                surface.connect_height_notify(glib::clone!(
+                    #[strong]
+                    ui,
+                    #[strong]
+                    fit,
+                    #[weak]
+                    window,
+                    move |surface| if *ui.window.borrow() == window {
+                        fit(surface.height());
+                    }
+                ));
+                let (ui, add_keyboard) = (ui.clone(), add_keyboard.clone());
+                let first = Cell::new(true);
+                surface.connect_layout(move |_, _, _| {
+                    if !first.take() {
+                        return;
+                    }
+                    // Before the carousel has a size, it would stop at the first user and report them as chosen.
+                    if let Some(face) = ui.faces.get(ui.selected.get()) {
+                        ui.carousel.scroll_to(face, false);
+                    }
+                    // A closed keyboard can wait until the rest is on screen.
+                    if ui.keys.child().is_none() {
+                        glib::idle_add_local_once(add_keyboard.clone());
+                    }
+                });
             });
         }
-    ));
+    );
 
     // What PAM nearly always asks. Typing works right away, before it did.
     ui.set_prompt("Password");
+    if let Some(lock) = &ui.lock {
+        ui.hold(&**lock, add_window, fit);
+        return ui.talk(None);
+    }
+    let window = ui.window.borrow().clone();
+    add_window(&window);
+    window.set_content(Some(&ui.page));
     ui.entry.grab_focus();
-    ui.window.present();
+    window.present();
     if ui.sessions.is_empty() {
         ui.show("No desktop session is installed.");
     } else {
@@ -634,7 +732,95 @@ pub fn open(start: Start) {
     }
 }
 
+fn new_window(locking: bool) -> adw::Window {
+    let window = adw::Window::builder()
+        .title(if locking { "Locked" } else { "Log in" })
+        .maximized(!locking)
+        .build();
+    // Only a login closes the window, not a shortcut such as Alt+F4.
+    window.connect_close_request(|_| glib::Propagation::Stop);
+    window
+}
+
 impl Ui {
+    /// Locks the screen, with a window on every monitor. The page is on the one that gets the keys.
+    fn hold(
+        self: &Rc<Self>,
+        lock: &dyn Lock,
+        add_window: impl Fn(&adw::Window) + 'static,
+        fit: impl Fn(i32) + Clone + 'static,
+    ) {
+        let window_for = glib::clone!(
+            #[strong(rename_to = ui)]
+            self,
+            #[strong]
+            fit,
+            move |monitor: &gdk::Monitor| {
+                let window = new_window(true);
+                add_window(&window);
+                if ui.page.root().is_none() {
+                    fit(monitor.geometry().height());
+                    ui.move_to(&window);
+                }
+                let (ui, fit) = (ui.clone(), fit.clone());
+                window.connect_is_active_notify(move |window| {
+                    if !window.is_active() {
+                        return;
+                    }
+                    // Not while GTK is still handling the change.
+                    glib::idle_add_local_once(glib::clone!(
+                        #[strong]
+                        ui,
+                        #[strong]
+                        fit,
+                        #[weak]
+                        window,
+                        move || if window.is_active() {
+                            fit(window.height());
+                            ui.move_to(&window);
+                        }
+                    ));
+                });
+                window
+            }
+        );
+        let display = gtk::prelude::WidgetExt::display(&self.page);
+        display.monitors().connect_items_changed(glib::clone!(
+            #[strong(rename_to = ui)]
+            self,
+            move |_, _, _, _| {
+                let (ui, fit) = (ui.clone(), fit.clone());
+                // Once the unplugged monitor's window is gone.
+                glib::idle_add_local_once(move || {
+                    let mut windows = gtk::Window::list_toplevels().into_iter();
+                    let other = windows
+                        .find(|w| w.is_mapped())
+                        .and_downcast::<adw::Window>();
+                    if let Some(window) = other.filter(|_| ui.page.root().is_none()) {
+                        fit(window.height());
+                        ui.move_to(&window);
+                    }
+                });
+            }
+        ));
+        lock.lock(Box::new(window_for));
+    }
+
+    fn move_to(&self, window: &adw::Window) {
+        let old = self.window.replace(window.clone());
+        if self.page.root().is_some() {
+            if old == *window {
+                return;
+            }
+            if let Some(dialog) = old.visible_dialog() {
+                dialog.force_close();
+            }
+            old.set_content(None::<&gtk::Widget>);
+        }
+        window.set_content(Some(&self.page));
+        self.focus_answer();
+    }
+
     fn selected_user(&self) -> Option<&User> {
         self.users.get(self.selected.get())
     }
@@ -701,6 +887,7 @@ impl Ui {
             vec![
                 self.entry.upcast_ref(),
                 self.peek.upcast_ref(),
+                self.finger.upcast_ref(),
                 self.submit.upcast_ref(),
             ],
             vec![self.view.upcast_ref(), self.keyboard.upcast_ref()],
@@ -753,7 +940,8 @@ impl Ui {
 
     /// Moves around with a game controller, unless it's typing. Returns whether the button was for this.
     fn navigate(self: &Rc<Self>, button: Button) -> bool {
-        let dialog = self.window.visible_dialog();
+        let window = self.window.borrow().clone();
+        let dialog = window.visible_dialog();
         let list = self.session_list().map(|(list, ..)| list);
         let list = list.filter(|list| list.is_visible());
         // These two open on top of everything, also the keyboard.
@@ -769,7 +957,7 @@ impl Ui {
             // Opens the keyboard.
             Button::A if !on_top && has_focus(&self.entry) => return false,
             Button::A => {
-                if let Some(here) = GtkWindowExt::focus(&self.window) {
+                if let Some(here) = GtkWindowExt::focus(&window) {
                     here.activate();
                 }
                 return true;
@@ -784,7 +972,7 @@ impl Ui {
             }
             _ => return on_top,
         };
-        self.window.set_focus_visible(true);
+        window.set_focus_visible(true);
         if list.is_some() {
             self.move_in_list(direction);
         } else if let Some(dialog) = dialog {
@@ -826,7 +1014,7 @@ impl Ui {
     }
 
     fn turn_off_when_idle(self: &Rc<Self>) {
-        self.wake_from(&self.window);
+        self.wake_from(&*self.window.borrow());
         glib::timeout_add_seconds_local(
             5,
             glib::clone!(
@@ -846,7 +1034,7 @@ impl Ui {
     }
 
     fn monitor(&self) -> Option<gdk::Monitor> {
-        let display = gtk::prelude::WidgetExt::display(&self.window);
+        let display = gtk::prelude::WidgetExt::display(&self.page);
         display.monitors().item(0).and_downcast()
     }
 
@@ -859,9 +1047,9 @@ impl Ui {
             return;
         };
         // An open list keeps all keys to itself, so they wouldn't turn the screen on.
-        close_popovers(self.window.upcast_ref());
+        close_popovers(self.page.upcast_ref());
         // Or it would still be on Restart, for example, without showing it.
-        if let Some(power) = self.window.visible_dialog() {
+        if let Some(power) = self.window.borrow().visible_dialog() {
             power.close();
         }
         self.screen
@@ -950,8 +1138,23 @@ impl Ui {
         self.session.set_selected(i.unwrap_or(0) as u32);
     }
 
+    /// Lets PAM ask for a finger. If that fails, it asks for the password again.
+    fn scan(self: &Rc<Self>) {
+        if !self.busy.get() {
+            self.ready.set(false);
+            self.message.set_text("");
+            self.scanning.set(true);
+            // The password can be typed while the reader waits.
+            self.entry.grab_focus();
+            self.talk(None);
+        }
+    }
+
     fn submit(self: &Rc<Self>) {
         if self.busy.get() {
+            // The reader can't be stopped, so the password has to wait until it gives up.
+            self.entered
+                .set(self.scanning.get() && !self.entry.text().is_empty());
             return;
         }
         if self.ready.get() {
@@ -1042,6 +1245,8 @@ impl Ui {
                 ui.client.take();
                 ui.show("The login service isn't answering. Try again.");
             }
+            ui.scanning.set(false);
+            let entered = ui.entered.take();
             ui.set_busy(false);
             if ui.selected.get() != user {
                 return ui.start_over();
@@ -1049,6 +1254,9 @@ impl Ui {
             // Someone using the arrow keys may not have reached the right user yet.
             if !ui.in_carousel() {
                 ui.focus_answer();
+            }
+            if entered && ui.asking.get() {
+                ui.submit();
             }
         });
     }
@@ -1063,12 +1271,14 @@ impl Ui {
             let ui = self.clone();
             let wait = glib::timeout_add_local_once(Duration::from_millis(400), move || {
                 ui.wait.take();
-                ui.submit.set_sensitive(false);
+                ui.submit.set_sensitive(ui.scanning.get());
+                ui.finger.set_sensitive(false);
             });
             self.wait.replace(Some(wait));
             return;
         }
         self.submit.set_sensitive(true);
+        self.finger.set_sensitive(true);
         let ready = self.ready.get();
         self.field.set_visible(!ready);
         self.submit.set_hexpand(ready);
@@ -1105,14 +1315,16 @@ impl Ui {
                 early = (name == user.name).then_some(reply);
                 client
             }
-            (None, None) => wait(connect).await?,
+            (None, None) => wait(self.connect).await?,
         };
         self.client.replace(Some(client.clone()));
         let mut failed = false;
         loop {
+            // Asking for a finger again after a failure would never end.
+            let scanning = self.scanning.get() && !failed;
             let confirmed = self.ready.take();
             let first = answer.is_none();
-            let answered = answer.is_some() || confirmed;
+            let answered = answer.is_some() || confirmed || scanning;
             let greetd = client.clone();
             let mut reply = match (answer.take(), early.take()) {
                 (Some(answer), _) => wait(move || greetd.answer(Some(&answer))).await?,
@@ -1120,10 +1332,15 @@ impl Ui {
                 (None, Some(reply)) => reply,
                 (None, None) => {
                     let user = user.name.clone();
-                    wait(move || log_in(&greetd, &user)).await?
+                    let list = scanning.then(|| finger_list(&self.state_path));
+                    wait(move || log_in(&greetd, &user, list.as_deref())).await?
                 }
             };
             while let Reply::Notice(text) = reply {
+                if scanning {
+                    // The reader says something for every try.
+                    self.message.set_text("");
+                }
                 self.show(&text);
                 let greetd = client.clone();
                 reply = wait(move || greetd.answer(None)).await?;
@@ -1138,10 +1355,18 @@ impl Ui {
                     self.ready.set(true);
                     return Ok(());
                 }
+                if let Some(lock) = &self.lock {
+                    lock.unlock();
+                    say_locked(false).await;
+                    std::process::exit(0);
+                }
                 reply = self.start_session(client.clone(), user).await?;
             }
             match reply {
                 Reply::Question { text, secret } => {
+                    if scanning && self.message.text().is_empty() {
+                        self.show("The fingerprint reader found no finger to compare with.");
+                    }
                     // What's in the entry stays there, except for another question: that may be about
                     // something else, or show its answer on screen.
                     if !first || !secret {
@@ -1154,7 +1379,7 @@ impl Ui {
                     return Ok(());
                 }
                 Reply::Failure { auth, text } => {
-                    self.show(&explain(auth, &text));
+                    self.show(&explain(auth, &text, self.lock.is_some()));
                     // Ask again, unless it failed by itself: that would repeat forever.
                     if !answered {
                         return Ok(());
@@ -1237,11 +1462,14 @@ impl Ui {
                 dialog.close();
             }
         ));
-        for (icon, label, method) in [
+        let all = [
             ("system-shutdown-symbolic", "Power off", "PowerOff"),
             ("system-reboot-symbolic", "Restart", "Reboot"),
             ("weather-clear-night-symbolic", "Sleep", "Suspend"),
-        ] {
+        ];
+        // Whoever walks by a locked screen must not lose its user's open work.
+        let offered = if self.lock.is_some() { &all[2..] } else { &all };
+        for &(icon, label, method) in offered {
             let face = gtk::Box::new(gtk::Orientation::Vertical, 12);
             face.set_valign(gtk::Align::Center);
             face.append(&gtk::Image::builder().icon_name(icon).pixel_size(48).build());
@@ -1260,7 +1488,7 @@ impl Ui {
                     dialog.close();
                     let ui = ui.clone();
                     glib::spawn_future_local(async move {
-                        if let Err(e) = logind(method).await {
+                        if let Err(e) = logind("", "Manager", method, false).await {
                             eprintln!("{method}: {e}");
                             ui.show(&format!("{label} didn't work."));
                         }
@@ -1269,7 +1497,7 @@ impl Ui {
             ));
             choices.append(&button);
         }
-        dialog.present(Some(&self.window));
+        dialog.present(Some(&*self.window.borrow()));
     }
 }
 
@@ -1344,9 +1572,10 @@ fn direction(key: gdk::Key, held: gdk::ModifierType) -> Option<DirectionType> {
 }
 
 /// greetd reports a PAM failure as the name of its error code.
-fn explain(auth: bool, text: &str) -> String {
+fn explain(auth: bool, text: &str, locked: bool) -> String {
+    let what = if locked { "Unlocking" } else { "Login" };
     if !auth {
-        return format!("Login failed: {text}");
+        return format!("{what} failed: {text}");
     }
     if text.contains("NEW_AUTHTOK_REQD") {
         // greetd 0.10 never asks for a new password.
@@ -1354,26 +1583,33 @@ fn explain(auth: bool, text: &str) -> String {
     } else if text.contains("ACCT_EXPIRED") {
         "This account has expired.".to_owned()
     } else {
-        "Login failed. Check the password and try again.".to_owned()
+        format!("{what} failed. Check the password and try again.")
     }
 }
 
-async fn logind(method: &str) -> Result<(), glib::Error> {
-    let interactive = false;
+/// Everything used here takes one yes or no.
+async fn logind(path: &str, of: &str, method: &str, value: bool) -> Result<(), glib::Error> {
     gio::bus_get_future(gio::BusType::System)
         .await?
         .call_future(
             Some("org.freedesktop.login1"),
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
+            &format!("/org/freedesktop/login1{path}"),
+            &format!("org.freedesktop.login1.{of}"),
             method,
-            Some(&(interactive,).to_variant()),
+            Some(&(value,).to_variant()),
             None,
             gio::DBusCallFlags::NONE,
-            -1,
+            1000,
         )
         .await?;
     Ok(())
+}
+
+/// Lets other programs ask logind whether the screen is locked.
+pub async fn say_locked(locked: bool) {
+    if let Err(e) = logind("/session/auto", "Session", "SetLockedHint", locked).await {
+        eprintln!("can't tell logind about the lock: {e}");
+    }
 }
 
 /// Shows `label` in the password box while Caps Lock is on, also for keyboards plugged in later.
