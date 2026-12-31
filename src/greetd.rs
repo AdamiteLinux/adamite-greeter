@@ -8,7 +8,7 @@ use gtk::glib;
 use serde_json::{Value, json};
 
 /// greetd itself can't pass on a PAM message longer than 10 KiB.
-const MAX_REPLY: usize = 64 * 1024;
+const MAX_MESSAGE: usize = 64 * 1024;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -34,11 +34,20 @@ pub struct Client(Arc<UnixStream>);
 
 impl Client {
     pub fn connect(path: &str) -> Result<Self, Error> {
-        Ok(Self(Arc::new(UnixStream::connect(path)?)))
+        Ok(Self::new(UnixStream::connect(path)?))
+    }
+
+    pub fn new(stream: UnixStream) -> Self {
+        Self(Arc::new(stream))
     }
 
     pub fn create_session(&self, username: &str) -> Result<Reply, Error> {
         self.request(json!({"type": "create_session", "username": username}))
+    }
+
+    /// Only `pam.rs` knows this one. greetd has no such choice, and ignores it.
+    pub fn create_session_with_finger(&self, username: &str) -> Result<Reply, Error> {
+        self.request(json!({"type": "create_session", "username": username, "finger": true}))
     }
 
     pub fn answer(&self, response: Option<&str>) -> Result<Reply, Error> {
@@ -54,22 +63,28 @@ impl Client {
     }
 
     fn request(&self, request: Value) -> Result<Reply, Error> {
-        let body = request.to_string();
-        let mut message = u32::try_from(body.len())?.to_ne_bytes().to_vec();
-        message.extend_from_slice(body.as_bytes());
-        let mut stream = &*self.0;
-        stream.write_all(&message)?;
-
-        let mut length = [0; 4];
-        stream.read_exact(&mut length)?;
-        let length = u32::from_ne_bytes(length) as usize;
-        if length > MAX_REPLY {
-            return Err(format!("greetd announced a reply of {length} bytes").into());
-        }
-        let mut reply = vec![0; length];
-        stream.read_exact(&mut reply)?;
-        parse(&reply)
+        send(&self.0, &request)?;
+        parse(&receive(&self.0)?)
     }
+}
+
+pub fn send(mut stream: &UnixStream, message: &Value) -> Result<(), Error> {
+    let body = message.to_string();
+    let mut message = u32::try_from(body.len())?.to_ne_bytes().to_vec();
+    message.extend_from_slice(body.as_bytes());
+    Ok(stream.write_all(&message)?)
+}
+
+pub fn receive(mut stream: &UnixStream) -> Result<Value, Error> {
+    let mut length = [0; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_ne_bytes(length) as usize;
+    if length > MAX_MESSAGE {
+        return Err(format!("a message of {length} bytes was announced").into());
+    }
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body)?;
+    Ok(serde_json::from_slice(&body)?)
 }
 
 /// greetd joins the command with spaces and gives it to `sh -c`, so every argument has to be quoted.
@@ -79,8 +94,7 @@ fn quote(cmd: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn parse(data: &[u8]) -> Result<Reply, Error> {
-    let reply: Value = serde_json::from_slice(data)?;
+fn parse(reply: &Value) -> Result<Reply, Error> {
     let text = |key: &str| reply[key].as_str().unwrap_or_default().to_owned();
     match reply["type"].as_str() {
         Some("success") => Ok(Reply::Success),
@@ -110,14 +124,6 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::thread::{self, JoinHandle};
 
-    fn receive(stream: &mut UnixStream) -> Value {
-        let mut length = [0; 4];
-        stream.read_exact(&mut length).unwrap();
-        let mut body = vec![0; u32::from_ne_bytes(length) as usize];
-        stream.read_exact(&mut body).unwrap();
-        serde_json::from_slice(&body).unwrap()
-    }
-
     fn message(reply: Value) -> Vec<u8> {
         let body = reply.to_string();
         let mut message = (body.len() as u32).to_ne_bytes().to_vec();
@@ -134,7 +140,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut requests = Vec::new();
             for reply in replies {
-                requests.push(receive(&mut stream));
+                requests.push(receive(&stream).unwrap());
                 for byte in reply {
                     stream.write_all(&[byte]).unwrap();
                     thread::yield_now();

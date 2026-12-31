@@ -125,6 +125,25 @@ fn wifi_icon(strength: u8) -> String {
     format!("network-wireless-signal-{signal}-symbolic")
 }
 
+/// Whether a finger can be read here. False without fprintd.
+pub async fn has_finger_reader() -> bool {
+    let Ok(bus) = gio::bus_get_future(gio::BusType::System).await else {
+        return false;
+    };
+    bus.call_future(
+        Some("net.reactivated.Fprint"),
+        "/net/reactivated/Fprint/Manager",
+        "net.reactivated.Fprint.Manager",
+        "GetDefaultDevice",
+        None,
+        None,
+        gio::DBusCallFlags::NONE,
+        -1,
+    )
+    .await
+    .is_ok()
+}
+
 async fn get<T: glib::variant::FromVariant>(
     bus: &gio::DBusConnection,
     service: &str,

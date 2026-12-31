@@ -2,7 +2,7 @@
 # Builds the greeter and opens it in a window, with Cage and greetd in a container.
 # Everyone's password is "password", except for "guest", who has none. The sessions aren't installed
 # there, so after a login the greeter comes back with that user in the middle. Ctrl+C stops it.
-# The battery and Wi-Fi are pretend: with the real system bus, the power button would be real too.
+# The battery, Wi-Fi and fingerprint reader are pretend (see pretend-status.py): with the real system bus, the power button would be real too.
 set -e
 cd "$(dirname "$0")"
 podman build -t adamite-greeter-dev -f Containerfile.dev .
@@ -15,7 +15,10 @@ podman run --rm --init --tz=local \
     adamite-greeter-dev sh -c '
         cargo build --release
         install -m755 target/release/adamite-greeter data/adamite-greeter-* /usr/bin/
+        # greetd runs the greeter as root here, whose files are elsewhere.
+        sed s,/var/lib/greetd,/root, data/adamite-greeter.pam >/etc/pam.d/adamite-greeter
+        sed -i "/^\[general\]/a service = \"adamite-greeter\"" /etc/greetd/config.toml
         mkdir -p /run/dbus
         dbus-daemon --system --fork
         python3 pretend-status.py &
-        exec greetd'
+        LD_PRELOAD=/usr/lib64/no-mlockall.so exec greetd'
